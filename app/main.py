@@ -270,13 +270,12 @@ class JobStore:
     def update(self, job_id: str, **changes: object) -> Job:
         with self._lock:
             current = self._jobs.get(job_id)
-        if current is None:
-            job_file = settings.storage_dir / job_id / "job.json"
-            try:
-                current = Job.model_validate_json(job_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                raise KeyError(f"任务不存在或已被删除: {job_id}") from None
-        with self._lock:
+            if current is None:
+                job_file = settings.storage_dir / job_id / "job.json"
+                try:
+                    current = Job.model_validate_json(job_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    raise KeyError(f"任务不存在或已被删除: {job_id}") from None
             updated = current.model_copy(
                 update={"updated_at": datetime.now(timezone.utc), **changes}
             )
@@ -317,7 +316,7 @@ class ProjectStore:
 
     def __init__(self) -> None:
         self._projects: dict[str, Project] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._load()
 
     @property
@@ -335,10 +334,13 @@ class ProjectStore:
             return
 
     def _persist(self) -> None:
-        self.index_file.write_text(
+        tmp = self.index_file.with_suffix(".json.tmp")
+        tmp.write_text(
             json.dumps({"projects": [p.model_dump(mode="json") for p in self._projects.values()]}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+
+        tmp.replace(self.index_file)
 
     def list(self) -> list[Project]:
         with self._lock:
@@ -370,22 +372,24 @@ class ProjectStore:
             return updated
 
     def add_job(self, project_id: str, job: Job) -> Project:
-        project = self.get(project_id)
-        ids = list(project.job_ids)
-        if job.id not in ids:
-            ids.append(job.id)
-        artifacts = list(project.artifacts)
-        model_path = job_dir(job.id) / "merge" / "merged_cube_final.glb"
-        if model_path.exists() and not any(a.path == str(model_path) for a in artifacts):
-            artifacts.append(Artifact(name="黄色正方体定稿", path=str(model_path), approved=True))
-        return self.update(project_id, job_ids=ids, artifacts=artifacts)
+        with self._lock:
+            project = self.get(project_id)
+            ids = list(project.job_ids)
+            if job.id not in ids:
+                ids.append(job.id)
+            artifacts = list(project.artifacts)
+            model_path = job_dir(job.id) / "merge" / "merged_cube_final.glb"
+            if model_path.exists() and not any(a.path == str(model_path) for a in artifacts):
+                artifacts.append(Artifact(name="黄色正方体定稿", path=str(model_path), approved=True))
+            return self.update(project_id, job_ids=ids, artifacts=artifacts)
 
     def add_artifact(self, project_id: str, artifact: Artifact) -> Project:
-        project = self.get(project_id)
-        # 以路径去重，允许登记时更新同一产物的名称或审核状态。
-        artifacts = [item for item in project.artifacts if item.path != artifact.path]
-        artifacts.append(artifact)
-        return self.update(project_id, artifacts=artifacts)
+        with self._lock:
+            project = self.get(project_id)
+            # 以路径去重，允许登记时更新同一产物的名称或审核状态。
+            artifacts = [item for item in project.artifacts if item.path != artifact.path]
+            artifacts.append(artifact)
+            return self.update(project_id, artifacts=artifacts)
 
 
 def seed_projects() -> None:
@@ -1986,13 +1990,6 @@ async def _create_job(
         raise HTTPException(status_code=415, detail="不支持的视频格式")
 
     job = store.create(video.filename or f"input{suffix}")
-    if project_id:
-        # 上传时就固定序号；若用户连续上传多个视频，不能等前一个完成后再猜谁是首段。
-        job = store.update(
-            job.id,
-            project_id=project_id,
-            project_sequence=len(project.job_ids) + 1 if project is not None else None,
-        )
     destination = job_dir(job.id) / f"input{suffix}"
     destination.parent.mkdir(parents=True, exist_ok=True)
     size = 0
@@ -2016,9 +2013,16 @@ async def _create_job(
         shutil.rmtree(job_dir(job.id), ignore_errors=True)
         store.remove(job.id)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    persist_job(job)
     if project_id:
-        projects.add_job(project_id, job)
+        # Reserve a sequence only for validated uploads, in commit order.
+        with projects._lock:
+            current = projects.get(project_id)
+            job = store.update(job.id, project_id=project_id,
+                               project_sequence=len(current.job_ids) + 1)
+            persist_job(job)
+            projects.add_job(project_id, job)
+    else:
+        persist_job(job)
     background_tasks.add_task(run_reconstruction, job.id)
     return job
 
@@ -2092,8 +2096,14 @@ def resume_job(job_id: str, background_tasks: BackgroundTasks) -> Job:
     省下整段稀疏重建（本例中约 3.5 小时）。
     """
     job = store.get(job_id)
-    if not (job_dir(job_id) / "dense" / "sparse").exists():
-        raise HTTPException(status_code=409, detail="该任务没有可续跑的稠密中间产物（dense/ 不存在）")
+    dense = job_dir(job_id) / "dense"
+    sparse = dense / "sparse"
+    if (not (dense / "stereo").is_dir() or not (dense / "images").is_dir()
+            or not any(all((sparse / f"{part}.{ext}").is_file()
+                           and (sparse / f"{part}.{ext}").stat().st_size > 0
+                           for part in ("cameras", "images", "points3D"))
+                       for ext in ("bin", "txt"))):
+        raise HTTPException(status_code=409, detail="稠密重建中间产物不完整，请重新执行预处理")
     if result_file(job_id).exists():
         raise HTTPException(status_code=409, detail="该任务已经生成过模型，无需续跑")
     if pipeline_lock.locked():
