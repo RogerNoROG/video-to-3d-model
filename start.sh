@@ -102,7 +102,7 @@ start() {
   elif alive "$BACKEND_PID"; then
     echo "后端已在运行 (pid $(cat "$BACKEND_PID"))"
   else
-    detach "$BACKEND_LOG" ./.venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 \
+    detach "$BACKEND_LOG" ./.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 \
       > "$BACKEND_PID"
     echo "后端已启动 (pid $(cat "$BACKEND_PID"))，日志 $BACKEND_LOG"
   fi
@@ -111,7 +111,7 @@ start() {
   elif alive "$FRONTEND_PID"; then
     echo "前端已在运行 (pid $(cat "$FRONTEND_PID"))"
   else
-    detach "$FRONTEND_LOG" python3 -m http.server 5500 > "$FRONTEND_PID"
+    detach "$FRONTEND_LOG" ./.venv/bin/python -m uvicorn app.frontend:app --host 127.0.0.1 --port 5500 > "$FRONTEND_PID"
     echo "前端已启动 (pid $(cat "$FRONTEND_PID")): http://localhost:5500/video_upload.html"
   fi
   # 后端冷启动约 2-3 秒，轮询等待而不是 sleep 固定时长
