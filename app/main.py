@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -18,6 +19,8 @@ from typing import Annotated, Callable, Iterator
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import open3d as o3d
@@ -220,7 +223,7 @@ class JobStore:
         with self._lock:
             job = self._jobs.get(job_id)
         if job is None:
-            job_file = settings.storage_dir / job_id / "job.json"
+            job_file = job_dir(job_id) / "job.json"
             try:
                 job = Job.model_validate_json(job_file.read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -271,7 +274,7 @@ class JobStore:
         with self._lock:
             current = self._jobs.get(job_id)
             if current is None:
-                job_file = settings.storage_dir / job_id / "job.json"
+                job_file = job_dir(job_id) / "job.json"
                 try:
                     current = Job.model_validate_json(job_file.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
@@ -484,9 +487,22 @@ store = JobStore()
 projects = ProjectStore()
 pipeline_lock = threading.Lock()
 app = FastAPI(title="Video to 3D Model API", version="0.1.0")
+LOCAL_ORIGINS = {f"http://{host}:{port}" for host in ("localhost", "127.0.0.1")
+                 for port in (5500, 8000)}
+
+
+@app.middleware("http")
+async def check_browser_origin(request, call_next):
+    origin = request.headers.get("origin")
+    if origin and origin not in LOCAL_ORIGINS:
+        return JSONResponse({"detail": "不允许的网页来源"}, status_code=403)
+    return await call_next(request)
+
+
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=sorted(LOCAL_ORIGINS),
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -526,7 +542,7 @@ class AssistantMessage(BaseModel):
 class AssistantChatRequest(BaseModel):
     """网页 AI 助手的一次请求。
 
-    接口地址与密钥由网页从本机 localStorage 读出来随请求带上：
+    接口地址与密钥由当前网页随请求带上：
     密钥只在这一次请求里透传（不落盘、不进项目文件），而转发由本机后端完成，
     可以避开第三方接口的浏览器跨域限制。
     """
@@ -539,7 +555,10 @@ class AssistantChatRequest(BaseModel):
 
 
 def job_dir(job_id: str) -> Path:
-    return settings.storage_dir / job_id
+    directory = settings.storage_dir / job_id
+    if (not re.fullmatch(r"[A-Za-z0-9_-]+", job_id) or directory.is_symlink()):
+        raise HTTPException(status_code=404, detail="无效任务目录")
+    return directory
 
 
 def result_file(job_id: str) -> Path:
@@ -692,10 +711,17 @@ def with_eta(job: Job) -> Job:
 
 
 def persist_job(job: Job) -> None:
-    job_dir(job.id).mkdir(parents=True, exist_ok=True)
-    (job_dir(job.id) / "job.json").write_text(
-        job.model_dump_json(indent=2, exclude={"eta_seconds", "stage_eta_seconds", "step_etas"}), encoding="utf-8"
-    )
+    directory = job_dir(job.id)
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temp:
+        path = Path(temp.name)
+    try:
+        path.write_text(job.model_dump_json(
+            indent=2, exclude={"eta_seconds", "stage_eta_seconds", "step_etas"}
+        ), encoding="utf-8")
+        path.replace(directory / "job.json")
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def object_cloud_file(job_id: str) -> Path:
@@ -1896,6 +1922,21 @@ def _post_chat_completions(url: str, headers: dict, messages: list[dict],
                            model: str, tools: list[dict] | None) -> dict:
     import urllib.error
     import urllib.request
+    from urllib.parse import urlsplit
+
+    class RejectRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    try:
+        endpoint = urlsplit(url)
+        valid = (endpoint.hostname and endpoint.username is None and
+                 (endpoint.scheme == "https" or
+                  (endpoint.scheme == "http" and endpoint.hostname in {"127.0.0.1", "::1", "localhost"})))
+    except ValueError:
+        valid = False
+    if not valid:
+        raise HTTPException(status_code=400, detail="助手需使用 HTTPS 或本机回环地址")
 
     body: dict = {"messages": messages}
     if model:
@@ -1907,13 +1948,13 @@ def _post_chat_completions(url: str, headers: dict, messages: list[dict],
         url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST"
     )
     try:
-        with urllib.request.urlopen(request, timeout=180) as response:
+        with urllib.request.build_opener(RejectRedirect).open(request, timeout=180) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", "replace")[:400]
-        raise HTTPException(status_code=502, detail=f"上游返回 {error.code}：{detail}") from error
-    except Exception as error:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"无法访问上游接口：{error}") from error
+        error.close()
+        raise HTTPException(status_code=502, detail=f"上游返回 HTTP {error.code}") from None
+    except (ValueError, OSError, urllib.error.URLError):
+        raise HTTPException(status_code=502, detail="无法访问上游接口或解析响应") from None
 
 
 @app.post("/api/v1/assistant/chat")
@@ -1939,7 +1980,7 @@ def assistant_chat(payload: AssistantChatRequest) -> dict:
         data = _post_chat_completions(base, headers, messages, payload.model, ASSISTANT_TOOLS)
         choices = data.get("choices") or []
         if not choices:
-            raise HTTPException(status_code=502, detail=f"上游响应不符合 OpenAI 规范：{str(data)[:300]}")
+            raise HTTPException(status_code=502, detail="上游响应不符合 OpenAI 规范")
         message = choices[0].get("message") or {}
         calls = message.get("tool_calls") or []
         if not calls:

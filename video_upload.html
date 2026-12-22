@@ -182,7 +182,7 @@
       <label>接口地址（OpenAI 兼容）<input id="settingsEndpoint" type="url" placeholder="https://api.openai.com/v1" autocomplete="off"></label>
       <label>API Key<input id="settingsKey" type="password" placeholder="sk-…" autocomplete="off"></label>
       <label>模型名（可选）<input id="settingsModel" type="text" placeholder="gpt-4o-mini" autocomplete="off"></label>
-      <p class="project-summary">只保存在本机浏览器 localStorage；请求经本机后端转发（避开浏览器跨域限制），密钥不写进项目文件。</p>
+      <p class="project-summary">密钥只在当前页面内存中使用，刷新后请重新输入。请求经本机后端转发（避开浏览器跨域限制），密钥不写进项目文件。</p>
       <div class="settings-actions"><button id="settingsSave" type="button">保存</button><button id="settingsClose" class="secondary" type="button">关闭</button></div>
     </div>
   </dialog>
@@ -226,7 +226,8 @@
     function setModel(entry) {
       if (!entry) return;
       state.activeArtifact = entry;
-      const url = entry.override ? new URL(entry.path, location.href).href : artifactUrl(entry.index);
+      const url = entry.override ? new URL(entry.path, entry.path.startsWith('/api/') ? API : location.href).href : artifactUrl(entry.index);
+      if (!['http:', 'https:'].includes(new URL(url).protocol)) return;
       $('modelViewer').src = url;
       $('modelTitle').textContent = entry.kind === 'alignment-candidate' ? '最新自动对齐候选' : entry.path === LATEST_PATH ? '当前审核模型' : entry.approved ? '已批准基准模型' : '候选模型';
       $('modelPath').textContent = entry.path;
@@ -396,10 +397,16 @@
     };
 
     // ---------------- AI 助手（OpenAI 兼容接口） ----------------
-    // Key 只存本机 localStorage；请求经本机后端 /api/v1/assistant/chat 转发，
+    // Key 只保留在页面内存中；请求经本机后端 /api/v1/assistant/chat 转发，
     // 避开第三方接口的浏览器跨域限制，密钥也不写进项目文件。
     const CHAT_KEY = 'modelApi.assistant';
-    function chatConfig() { try { return JSON.parse(localStorage.getItem(CHAT_KEY)) || {}; } catch { return {}; } }
+    let pageKey = '';
+    function chatConfig() {
+      try {
+        const {endpoint, model} = JSON.parse(localStorage.getItem(CHAT_KEY)) || {};
+        return {endpoint, model, apiKey: pageKey};
+      } catch { return {}; }
+    }
     function renderChatConfig() {
       const config = chatConfig();
       $('chatConfigLabel').textContent = config.endpoint ? `${config.model || '默认模型'} · ${config.endpoint}` : '未配置接口';
@@ -457,7 +464,8 @@
     $('settingsClose').onclick = () => $('settingsDialog').close();
     $('settingsSave').onclick = () => {
       const config = { endpoint: $('settingsEndpoint').value.trim(), apiKey: $('settingsKey').value.trim(), model: $('settingsModel').value.trim() };
-      localStorage.setItem(CHAT_KEY, JSON.stringify(config));
+      pageKey = config.apiKey;
+      localStorage.setItem(CHAT_KEY, JSON.stringify({endpoint: config.endpoint, model: config.model}));
       renderChatConfig(); $('settingsDialog').close();
       appendChat('assistant', config.endpoint ? `已保存接口配置：${config.endpoint}` : '已清空接口配置。');
     };
@@ -517,7 +525,7 @@
       const direct = modelParams();
       if (direct.length) setModel(direct[0]);
       try { await loadProjects(); await refreshProject(); }
-      catch (error) { if (!direct.length) $('artifactList').innerHTML = `<div class="empty">服务不可用：${error.message}</div>`; }
+      catch (error) { if (!direct.length) $('artifactList').textContent = `服务不可用：${error.message}`; }
     })();
   </script>
 </body>
